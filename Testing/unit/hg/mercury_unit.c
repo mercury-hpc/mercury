@@ -388,6 +388,9 @@ hg_unit_init(int argc, char *argv[], bool listen, struct hg_unit_info *info)
         info->handle_max = info->hg_test_info.handle_max;
         if (info->handle_max == 0)
             info->handle_max = HG_TEST_HANDLE_MAX;
+        /* Each test thread needs at least one handle */
+        if (info->handle_max < info->hg_test_info.thread_count)
+            info->handle_max = info->hg_test_info.thread_count;
 
         info->handles = malloc(info->handle_max * sizeof(hg_handle_t));
         HG_TEST_CHECK_ERROR(info->handles == NULL, error, ret, HG_NOMEM,
