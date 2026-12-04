@@ -277,7 +277,7 @@ static unsigned long const na_ofi_prov_flags[] = {NA_OFI_PROV_TYPES};
 // #define NA_OFI_ADDR_OPT
 
 /* OPX */
-#define NA_OFI_OPX_NODE_PREFIX "ib"
+#define NA_OFI_OPX_NODE_PREFIX "hfi1_"
 
 /* IB */
 #ifndef AF_IB
@@ -467,32 +467,17 @@ struct na_ofi_psm2_addr {
 };
 
 /* OPX address */
-typedef uint32_t na_ofi_opx_uid_t;
-
-NA_PACKED(union na_ofi_opx_uid {
-    na_ofi_opx_uid_t fi;
-    NA_PACKED(struct {
-        uint16_t endpoint_id;
-        uint16_t lid;
-    });
-});
-
-NA_PACKED(union na_ofi_opx_address {
-    uint64_t raw;
-    NA_PACKED(struct {
-        uint8_t hfi1_rx;
-        uint8_t hfi1_unit;
-        uint8_t reliability_rx;
-        union na_ofi_opx_uid uid;
-        uint8_t rx_index;
-    });
-});
-
-NA_PACKED(struct na_ofi_opx_addr {
-    union na_ofi_opx_address addr;
-    uint32_t key;
-    uint32_t key_inst;
-});
+struct na_ofi_opx_addr {
+    struct {
+        uint8_t  hfi1_unit;
+        uint8_t  unused;
+        uint16_t hfi1_subctxt_rx; /* (Stored big endian) */
+        uint32_t lid;
+        uint64_t gid_hi;
+    } planes[2];
+    uint8_t tx_index;
+    uint8_t unused2[7];
+};
 
 /* GNI address */
 struct na_ofi_gni_addr {
@@ -1079,6 +1064,12 @@ static NA_INLINE int
 na_ofi_addr_key_equal_sib(hg_hash_table_key_t key1, hg_hash_table_key_t key2);
 
 /**
+ * Compare OPX address keys.
+ */
+static NA_INLINE int
+na_ofi_addr_key_equal_opx(hg_hash_table_key_t key1, hg_hash_table_key_t key2);
+
+/**
  * Lookup addr key from map.
  */
 static NA_INLINE struct na_ofi_addr *
@@ -1165,7 +1156,8 @@ na_ofi_parse_cxi_info(const char *str, char **node_p, char **service_p);
  * Parse OPX info.
  */
 static na_return_t
-na_ofi_parse_opx_info(const char *str, struct na_ofi_opx_addr **src_addr_p);
+na_ofi_parse_opx_info(
+    const char *hostname_info, struct na_ofi_opx_addr **src_addr_p);
 
 /**
  * Allocate new OFI class.
@@ -2755,28 +2747,36 @@ error:
 static na_return_t
 na_ofi_str_to_opx(const char *str, struct na_ofi_opx_addr *opx_addr)
 {
-    uint8_t rx_index, hfi1_rx, hfi1_unit, reliability_rx;
-    uint16_t lid, endpoint_id;
-    uint32_t key = 0, key_inst = 0;
+    uint64_t gid_hi = 0;
+    uint32_t lid;
+    uint16_t subctxt_rx;
+    uint8_t hfi1_unit;
     na_return_t ret;
-    int rc;
+    int rc, end;
 
-    /* Format - FI_ADDRESS.inst.:key(a.k.a - OFI_PORT) */
-    rc = sscanf(str,
-        "%*[^:]://%04hx.%04hx.%02hhx.%02hhx.%02hhx.%02hhx.%04x:%" SCNu32, &lid,
-        &endpoint_id, &rx_index, &hfi1_rx, &hfi1_unit, &reliability_rx,
-        &key_inst, &key);
-    NA_CHECK_SUBSYS_ERROR(addr, (rc != 6 && rc != 8), error, ret,
+    /* Format as printed by fi_av_straddr(): <lid>.<subctxt_rx>.<hfi1_unit> */
+    rc = sscanf(str, "%*[^:]://%08x.%04hx.%02hhx%n", &lid, &subctxt_rx,
+        &hfi1_unit, &end);
+    NA_CHECK_SUBSYS_ERROR(addr, rc != 3 || str[end] != '\0', error, ret,
         NA_PROTONOSUPPORT, "Could not convert addr string to OPX addr format");
 
-    *opx_addr = (struct na_ofi_opx_addr) {.addr.uid.lid = lid,
-        .addr.uid.endpoint_id = endpoint_id,
-        .addr.rx_index = rx_index,
-        .addr.hfi1_rx = hfi1_rx,
-        .addr.hfi1_unit = hfi1_unit,
-        .addr.reliability_rx = reliability_rx,
-        .key = key,
-        .key_inst = key_inst};
+    *opx_addr = (struct na_ofi_opx_addr) {
+        .planes = {
+            {
+                .hfi1_unit = hfi1_unit,
+                .hfi1_subctxt_rx = subctxt_rx,
+                .lid = lid,
+                .gid_hi = gid_hi
+            },
+            {
+                .hfi1_unit = hfi1_unit,
+                .hfi1_subctxt_rx = subctxt_rx,
+                .lid = lid,
+                .gid_hi = gid_hi
+            }
+         },
+         .tx_index = 0
+    };
 
     return NA_SUCCESS;
 
@@ -2947,12 +2947,10 @@ na_ofi_opx_to_key(const struct na_ofi_opx_addr *addr)
     uint64_t key;
     char opx_addr_str[NA_OFI_MAX_URI_LEN] = {'\0'};
 
-    /* Format - FI_ADDRESS.inst:key(a.k.a - OFI_PORT) */
-    snprintf(opx_addr_str, sizeof(opx_addr_str),
-        "%04x.%04x.%02x.%02x.%02x.%02x.%04x:%" PRIu32, addr->addr.uid.lid,
-        addr->addr.uid.endpoint_id, addr->addr.rx_index, addr->addr.hfi1_rx,
-        addr->addr.hfi1_unit, addr->addr.reliability_rx, addr->key_inst,
-        addr->key);
+    /* Format - same field order as fi_av_straddr() */
+    snprintf(opx_addr_str, sizeof(opx_addr_str), "%08x.%04x.%02x",
+        addr->planes[0].lid, addr->planes[0].hfi1_subctxt_rx,
+        addr->planes[0].hfi1_unit);
     key = (uint64_t) hg_hash_string(opx_addr_str);
 
     return key;
@@ -3304,6 +3302,22 @@ na_ofi_addr_key_equal_sib(hg_hash_table_key_t key1, hg_hash_table_key_t key2)
 
     return (memcmp(&addr_key1->addr.sib.sib_addr, &addr_key2->addr.sib.sib_addr,
                 sizeof(addr_key1->addr.sib.sib_addr)) == 0);
+}
+
+/*---------------------------------------------------------------------------*/
+static NA_INLINE int
+na_ofi_addr_key_equal_opx(hg_hash_table_key_t key1, hg_hash_table_key_t key2)
+{
+    struct na_ofi_addr_key *addr_key1 = (struct na_ofi_addr_key *) key1,
+                           *addr_key2 = (struct na_ofi_addr_key *) key2;
+
+    const struct na_ofi_opx_addr *a = &addr_key1->addr.opx,
+                                 *b = &addr_key2->addr.opx;
+
+    return a->planes[0].lid == b->planes[0].lid &&
+           a->planes[0].hfi1_subctxt_rx == b->planes[0].hfi1_subctxt_rx &&
+           a->planes[0].hfi1_unit == b->planes[0].hfi1_unit &&
+           a->planes[0].gid_hi == b->planes[0].gid_hi;
 }
 
 /*---------------------------------------------------------------------------*/
@@ -4264,30 +4278,32 @@ na_ofi_parse_opx_info(
 {
     struct na_ofi_opx_addr *src_addr = NULL;
     uint8_t hfi_unit = 0;
-    na_ofi_opx_uid_t uid = 0;
+    const char *info = hostname_info;
+    char *end = NULL;
+    unsigned long val;
     na_return_t ret;
 
-    if (sscanf(hostname_info, ":%" SCNu32, &uid) == 1) {
-        /* Only port */
-        NA_LOG_SUBSYS_DEBUG(cls, ":%" PRIu32, uid);
-    } else if (sscanf(hostname_info,
-                   NA_OFI_OPX_NODE_PREFIX "%" SCNu8 ":%" SCNu32, &hfi_unit,
-                   &uid) > 0) {
-        /* Interface and port */
-        NA_LOG_SUBSYS_DEBUG(
-            cls, NA_OFI_OPX_NODE_PREFIX "%" PRIu8 ":%" PRIu32, hfi_unit, uid);
-    } else
-        NA_GOTO_SUBSYS_ERROR(cls, error, ret, NA_PROTONOSUPPORT,
-            "Malformed OPX info, format is: <" NA_OFI_OPX_NODE_PREFIX
-            "[0-9]>:<uid>");
+    if (strncmp(info, NA_OFI_OPX_NODE_PREFIX,
+            sizeof(NA_OFI_OPX_NODE_PREFIX) - 1) == 0) {
+        info += sizeof(NA_OFI_OPX_NODE_PREFIX) - 1;
+        val = strtoul(info, &end, 10);
+        NA_CHECK_SUBSYS_ERROR(cls, end == info || val > UINT8_MAX, error, ret,
+            NA_PROTONOSUPPORT, "Malformed OPX info, invalid HFI unit");
+        hfi_unit = (uint8_t) val;
+        info = strchr(end, ':');
+    } else if (info[0] != ':')
+        info = NULL;
+
+    NA_CHECK_SUBSYS_ERROR(cls, info == NULL, error, ret, NA_PROTONOSUPPORT,
+        "Malformed OPX info, format is: [" NA_OFI_OPX_NODE_PREFIX
+        "<0-9>[/<interface>]]:<info>");
 
     src_addr = calloc(1, sizeof(*src_addr));
     NA_CHECK_SUBSYS_ERROR(addr, src_addr == NULL, error, ret, NA_NOMEM,
         "Could not allocate na ofi opx address");
 
-    src_addr->addr.hfi1_unit = hfi_unit;
-    /* Need to use the uuid field of the address because key requires 4 bytes */
-    src_addr->addr.uid.fi = uid;
+    src_addr->planes[0].hfi1_unit = hfi_unit;
+    src_addr->planes[1].hfi1_unit = hfi_unit;
 
     *src_addr_p = src_addr;
 
@@ -5481,10 +5497,12 @@ na_ofi_av_open(struct na_ofi_domain *na_ofi_domain,
         case FI_SOCKADDR_IB:
             map_key_equal_func = na_ofi_addr_key_equal_sib;
             break;
+        case FI_ADDR_OPX:
+            map_key_equal_func = na_ofi_addr_key_equal_opx;
+            break;
         case FI_SOCKADDR_IN:
         case FI_ADDR_PSMX:
         case FI_ADDR_PSMX2:
-        case FI_ADDR_OPX:
         case FI_ADDR_GNI:
         case FI_ADDR_CXI:
         case FI_ADDR_STR:
@@ -5938,18 +5956,18 @@ na_ofi_endpoint_get_src_addr(struct na_ofi_class *na_ofi_class)
             na_ofi_class->fi_info->src_addrlen);
     } else if (addr_format == FI_ADDR_OPX) {
         NA_CHECK_SUBSYS_ERROR(addr,
-            (addrlen != sizeof(struct na_ofi_opx_addr) &&
-                addrlen != sizeof(union na_ofi_opx_address)),
-            error, ret, NA_PROTONOSUPPORT,
-            "Address lengths do not match (expected %zu/%zu, got %zu)",
-            sizeof(union na_ofi_opx_address), sizeof(struct na_ofi_opx_addr),
-            na_ofi_class->fi_info->src_addrlen);
+            na_ofi_class->fi_info->src_addrlen > addrlen, error, ret,
+            NA_PROTONOSUPPORT,
+            "Address length exceeds OPX address storage (max %zu, got %zu)",
+            addrlen, na_ofi_class->fi_info->src_addrlen);
     } else
         NA_CHECK_SUBSYS_ERROR(addr,
             addrlen != na_ofi_class->fi_info->src_addrlen, error, ret,
             NA_PROTONOSUPPORT,
             "Address lengths do not match (expected %zu, got %zu)", addrlen,
             na_ofi_class->fi_info->src_addrlen);
+
+    memset(&addr_key, 0, sizeof(addr_key));
 
     /* Retrieve endpoint addr */
     rc = fi_getname(
@@ -8940,6 +8958,17 @@ na_ofi_addr_lookup(na_class_t *na_class, const char *name, na_addr_t **addr_p)
         name, addr_format, na_ofi_class->domain->auth_key, &addr_key.addr);
     NA_CHECK_SUBSYS_NA_ERROR(
         addr, error, ret, "Could not convert string to address");
+
+    /* OPX URI strings do not carry gid_hi; peers share the local subnet */
+    if (addr_format == FI_ADDR_OPX && addr_key.addr.opx.planes[0].gid_hi == 0 &&
+        na_ofi_class->endpoint->src_addr != NULL) {
+        addr_key.addr.opx.planes[0].gid_hi =
+            na_ofi_class->endpoint->src_addr->addr_key.addr.opx.planes[0]
+                .gid_hi;
+        addr_key.addr.opx.planes[1].gid_hi =
+            na_ofi_class->endpoint->src_addr->addr_key.addr.opx.planes[0]
+                .gid_hi;
+    }
 
     /* Create key from addr for faster lookups */
     addr_key.val = na_ofi_raw_addr_to_key(addr_format, &addr_key.addr);
