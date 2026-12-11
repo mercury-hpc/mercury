@@ -81,6 +81,10 @@
 #define NA_UCX_CONTEXT(na_context)                                             \
     ((struct na_ucx_context *) ((na_context)->plugin_context))
 
+/* Thread mode single */
+#define NA_UCX_THREAD_MODE_SINGLE(na_ucx_class)                                \
+    ((na_ucx_class)->thread_mode & NA_THREAD_MODE_SINGLE)
+
 /* Reset op ID */
 #define NA_UCX_OP_RESET(_op, _context, _cb_type, _cb, _arg, _addr)             \
     do {                                                                       \
@@ -110,8 +114,21 @@
         hg_atomic_set32(&_op->status, NA_UCX_OP_COMPLETED);                    \
     } while (0)
 
+#define NA_UCX_PRINT_ADDR_KEY_INFO_WARNING(_msg, _key)                         \
+    do {                                                                       \
+        char _host_string[NI_MAXHOST];                                         \
+        char _serv_string[NI_MAXSERV];                                         \
+                                                                               \
+        (void) getnameinfo((_key)->addr, (_key)->addrlen, _host_string,        \
+            sizeof(_host_string), _serv_string, sizeof(_serv_string),          \
+            NI_NUMERICHOST | NI_NUMERICSERV);                                  \
+                                                                               \
+        NA_LOG_SUBSYS_WARNING(                                                 \
+            addr, _msg " (%s:%s)", _host_string, _serv_string);                \
+    } while (0)
+
 #ifdef NA_HAS_DEBUG
-#    define NA_UCX_PRINT_ADDR_KEY_INFO(_msg, _key)                             \
+#    define NA_UCX_PRINT_ADDR_KEY_INFO_DEBUG(_msg, _key)                       \
         do {                                                                   \
             char _host_string[NI_MAXHOST];                                     \
             char _serv_string[NI_MAXSERV];                                     \
@@ -124,7 +141,7 @@
                 addr, _msg " (%s:%s)", _host_string, _serv_string);            \
         } while (0)
 #else
-#    define NA_UCX_PRINT_ADDR_KEY_INFO(_msg, _key) (void) 0
+#    define NA_UCX_PRINT_ADDR_KEY_INFO_DEBUG(_msg, _key) (void) 0
 #endif
 
 /************************************/
@@ -679,7 +696,8 @@ na_ucx_addr_map_remove(
  * Return false if the entry cannot be replaced.
  */
 static bool
-na_ucx_addr_map_evict(struct na_ucx_map *na_ucx_map, ucs_sock_addr_t *addr_key);
+na_ucx_addr_map_try_evict(
+    struct na_ucx_map *na_ucx_map, ucs_sock_addr_t *addr_key);
 
 /**
  * Hash packed worker address key.
@@ -811,6 +829,12 @@ na_ucx_addr_ref_incr(struct na_ucx_addr *na_ucx_addr);
  */
 static NA_INLINE void
 na_ucx_addr_ref_decr(struct na_ucx_addr *na_ucx_addr);
+
+/**
+ * Attempt to grab a reference (only increment ref count if > 0).
+ */
+static NA_INLINE bool
+na_ucx_addr_ref_get(hg_atomic_int32_t *refcount);
 
 /**
  * Allocate unexpected info.
@@ -1820,8 +1844,9 @@ na_ucp_listener_conn_cb(ucp_conn_request_h conn_request, void *arg)
         .addr = (const struct sockaddr *) &conn_request_attrs.client_address,
         .addrlen = sizeof(conn_request_attrs.client_address)};
 
-    if (na_ucx_addr_map_evict(&na_ucx_class->addr_map, &addr_key) &&
-        na_ucx_addr_map_lookup(&na_ucx_class->addr_map, &addr_key) == NULL) {
+    /* Check if we can evict an existing entry if a connection for this EP had
+     * already been established. */
+    if (na_ucx_addr_map_try_evict(&na_ucx_class->addr_map, &addr_key)) {
         /* Insert new entry and create new address */
         na_return_t ret =
             na_ucx_addr_map_insert(na_ucx_class, &na_ucx_class->addr_map,
@@ -1830,16 +1855,12 @@ na_ucp_listener_conn_cb(ucp_conn_request_h conn_request, void *arg)
             addr, error, ret, "Could not insert new address");
     } else {
         struct na_ucx_conn_request *na_ucx_conn_request;
-        char host_string[NI_MAXHOST];
-        char serv_string[NI_MAXSERV];
 
-        (void) getnameinfo(addr_key.addr, addr_key.addrlen, host_string,
-            sizeof(host_string), serv_string, sizeof(serv_string),
-            NI_NUMERICHOST | NI_NUMERICSERV);
-        NA_LOG_SUBSYS_WARNING(addr,
-            "An entry is already present for this "
-            "address (%s:%s), deferring connection",
-            host_string, serv_string);
+        /* A connection for this address is already present and being used, must
+         * defer new connection request. */
+        NA_UCX_PRINT_ADDR_KEY_INFO_WARNING("Deferring connection, an entry is "
+                                           "already present for this address",
+            &addr_key);
 
         na_ucx_conn_request =
             (struct na_ucx_conn_request *) malloc(sizeof(*na_ucx_conn_request));
@@ -3094,16 +3115,15 @@ unlock:
 
 /*---------------------------------------------------------------------------*/
 static bool
-na_ucx_addr_map_evict(struct na_ucx_map *na_ucx_map, ucs_sock_addr_t *addr_key)
+na_ucx_addr_map_try_evict(
+    struct na_ucx_map *na_ucx_map, ucs_sock_addr_t *addr_key)
 {
     struct na_ucx_addr *na_ucx_addr;
     ucp_ep_h ucp_ep = NULL;
     void *request = NULL;
-    bool evicted = false, conn_ref = false, ep_locked = false;
-    char host_string[NI_MAXHOST];
-    char serv_string[NI_MAXSERV];
+    bool conn_ref = false;
 
-    /* Avoid taking the write lock for new addresses */
+    /* Nothing to evict, no existing entry */
     if (na_ucx_addr_map_lookup(na_ucx_map, addr_key) == NULL)
         return true;
 
@@ -3122,23 +3142,16 @@ na_ucx_addr_map_evict(struct na_ucx_map *na_ucx_map, ucs_sock_addr_t *addr_key)
 
     /* Do not close the EP while another thread is posting on it. The
      * connection request is deferred and retried instead */
-    ep_locked =
-        !(na_ucx_addr->na_ucx_class->thread_mode & NA_THREAD_MODE_SINGLE);
-    if (ep_locked && !na_ucx_addr_ep_ref_try_update(&na_ucx_addr->ep_refcount))
+    if (!NA_UCX_THREAD_MODE_SINGLE(na_ucx_addr->na_ucx_class) &&
+        !na_ucx_addr_ep_ref_try_update(&na_ucx_addr->ep_refcount))
         goto unlock;
 
     /* Keep addr alive until its EP is closed below. If it is already being
      * released, its entry goes away soon and the request is retried. */
-    for (;;) {
-        int32_t refcount = hg_atomic_get32(&na_ucx_addr->refcount);
-
-        if (refcount <= 0) {
-            if (ep_locked)
-                hg_atomic_set32(&na_ucx_addr->ep_refcount, 0);
-            goto unlock;
-        }
-        if (hg_atomic_cas32(&na_ucx_addr->refcount, refcount, refcount + 1))
-            break;
+    if (!na_ucx_addr_ref_get(&na_ucx_addr->refcount)) {
+        if (!NA_UCX_THREAD_MODE_SINGLE(na_ucx_addr->na_ucx_class))
+            hg_atomic_set32(&na_ucx_addr->ep_refcount, 0);
+        goto unlock;
     }
 
     (void) hg_hash_table_remove(
@@ -3151,30 +3164,20 @@ na_ucx_addr_map_evict(struct na_ucx_map *na_ucx_map, ucs_sock_addr_t *addr_key)
     conn_ref = (hg_atomic_and32(&na_ucx_addr->status,
                     ~(NA_UCX_ADDR_RESOLVED | NA_UCX_ADDR_CONN_REF)) &
                    NA_UCX_ADDR_CONN_REF) != 0;
-
-    /* Senders now see a NULL EP */
     ucp_ep = na_ucx_addr->ucp_ep;
-    na_ucx_addr->ucp_ep = NULL;
-    if (ep_locked)
+    na_ucx_addr->ucp_ep = NULL; /* Senders now see a NULL EP */
+
+    if (!NA_UCX_THREAD_MODE_SINGLE(na_ucx_addr->na_ucx_class))
         hg_atomic_set32(&na_ucx_addr->ep_refcount, 0);
-    evicted = true;
 
-unlock:
     hg_thread_rwlock_release_wrlock(&na_ucx_map->lock);
-
-    if (!evicted)
-        return false;
 
     /* Close without holding the map lock, UCP takes the worker lock */
     na_ucp_ep_close(ucp_ep, true, &request);
-    if (request != NULL)
-        ucp_request_free(request);
+    (void) request; /* The request can be ignored as we are force closing */
 
-    (void) getnameinfo(addr_key->addr, addr_key->addrlen, host_string,
-        sizeof(host_string), serv_string, sizeof(serv_string),
-        NI_NUMERICHOST | NI_NUMERICSERV);
-    NA_LOG_SUBSYS_WARNING(addr, "Replacing stale entry for address (%s:%s)",
-        host_string, serv_string);
+    NA_UCX_PRINT_ADDR_KEY_INFO_WARNING(
+        "Replacing stale entry for address", addr_key);
 
     /* Last reference calls map_remove(), must not hold the lock */
     if (conn_ref)
@@ -3182,6 +3185,11 @@ unlock:
     na_ucx_addr_ref_decr(na_ucx_addr);
 
     return true;
+
+unlock:
+    hg_thread_rwlock_release_wrlock(&na_ucx_map->lock);
+
+    return false;
 }
 
 /*---------------------------------------------------------------------------*/
@@ -3419,7 +3427,8 @@ na_ucx_addr_release(struct na_ucx_addr *na_ucx_addr, bool force,
 {
     /* Make sure we remove from map before we close the EP */
     if (na_ucx_addr->addr_key.addr) {
-        NA_UCX_PRINT_ADDR_KEY_INFO("Removing address", &na_ucx_addr->addr_key);
+        NA_UCX_PRINT_ADDR_KEY_INFO_DEBUG(
+            "Removing address", &na_ucx_addr->addr_key);
 
         na_ucx_addr_map_remove(
             &na_ucx_addr->na_ucx_class->addr_map, na_ucx_addr);
@@ -3544,9 +3553,7 @@ na_ucx_conn_request_list_progress(struct na_ucx_class *na_ucx_class)
             .addrlen = sizeof(conn_request_attrs.client_address)};
 
         /* Replace the stale entry if it was busy when the request came in */
-        if (na_ucx_addr_map_evict(&na_ucx_class->addr_map, &addr_key) &&
-            na_ucx_addr_map_lookup(&na_ucx_class->addr_map, &addr_key) ==
-                NULL) {
+        if (na_ucx_addr_map_try_evict(&na_ucx_class->addr_map, &addr_key)) {
             NA_LOG_SUBSYS_DEBUG(addr, "Now accepting deferred connection");
 
             /* Insert new entry and create new address */
@@ -3561,18 +3568,11 @@ na_ucx_conn_request_list_progress(struct na_ucx_class *na_ucx_class)
 
             hg_time_get_current_ms(&now);
             if (hg_time_less(conn_request->deadline, now)) {
-                char host_string[NI_MAXHOST];
-                char serv_string[NI_MAXSERV];
-
-                (void) getnameinfo(addr_key.addr, addr_key.addrlen, host_string,
-                    sizeof(host_string), serv_string, sizeof(serv_string),
-                    NI_NUMERICHOST | NI_NUMERICSERV);
-                NA_LOG_SUBSYS_WARNING(addr,
-                    "Connection request timed out for address (%s:%s)",
-                    host_string, serv_string);
-                LIST_REMOVE(conn_request, entry);
+                NA_UCX_PRINT_ADDR_KEY_INFO_WARNING(
+                    "Connection request timed out for address", &addr_key);
                 (void) na_ucp_conn_reject(
                     na_ucx_class->ucp_listener, conn_request->request);
+                LIST_REMOVE(conn_request, entry);
                 free(conn_request);
                 count++;
             }
@@ -3598,6 +3598,7 @@ static void
 na_ucx_addr_reset(struct na_ucx_addr *na_ucx_addr, ucs_sock_addr_t *addr_key)
 {
     na_ucx_addr->ucp_ep = NULL;
+    na_ucx_addr->close_request = NULL;
     hg_atomic_init32(&na_ucx_addr->ep_refcount, 0);
     hg_atomic_init32(&na_ucx_addr->refcount, 1);
     hg_atomic_init32(&na_ucx_addr->status, NA_UCX_ADDR_CONN_REF);
@@ -3628,7 +3629,7 @@ na_ucx_addr_create(struct na_ucx_class *na_ucx_class, ucs_sock_addr_t *addr_key,
     na_return_t ret;
 
     if (addr_key != NULL) {
-        NA_UCX_PRINT_ADDR_KEY_INFO("Creating new address", addr_key);
+        NA_UCX_PRINT_ADDR_KEY_INFO_DEBUG("Creating new address", addr_key);
     }
 
 #ifdef NA_UCX_HAS_ADDR_POOL
@@ -3688,6 +3689,21 @@ na_ucx_addr_ref_decr(struct na_ucx_addr *na_ucx_addr)
         NA_LOG_SUBSYS_DEBUG(addr, "Releasing address %p", (void *) na_ucx_addr);
         na_ucx_addr_release(na_ucx_addr, false, na_ucx_addr_free_cb);
     }
+}
+
+/*---------------------------------------------------------------------------*/
+static NA_INLINE bool
+na_ucx_addr_ref_get(hg_atomic_int32_t *refcount)
+{
+    int32_t count = hg_atomic_get32(refcount);
+
+    while (count > 0 && count < INT32_MAX) {
+        if (hg_atomic_cas32(refcount, count, count + 1))
+            return true;
+        count = hg_atomic_get32(refcount);
+    }
+
+    return false;
 }
 
 /*---------------------------------------------------------------------------*/
