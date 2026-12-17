@@ -267,6 +267,7 @@ static unsigned long const na_ofi_prov_flags[] = {NA_OFI_PROV_TYPES};
 
 /* Address / URI max len */
 #define NA_OFI_MAX_URI_LEN (128)
+#define NA_OFI_MAX_AUTH_KEY_LEN (32)
 
 /* Address key hash */
 #define NA_OFI_HASH64(x)                                                       \
@@ -4890,6 +4891,82 @@ error:
 }
 
 /*---------------------------------------------------------------------------*/
+static bool
+na_ofi_cxi_auth_key_is_list(const char *str)
+{
+    return str && (strchr(str, ',') || strstr(str, ":cxi"));
+}
+
+/*---------------------------------------------------------------------------*/
+static bool
+na_ofi_cxi_auth_key_number(const char **str_p, uint32_t max, uint32_t *value_p)
+{
+    const char *str = *str_p;
+    uint32_t value = 0;
+
+    if (*str < '0' || *str > '9')
+        return false;
+    do {
+        uint32_t digit = (uint32_t) (*str - '0');
+
+        if (value > (max - digit) / 10)
+            return false;
+        value = value * 10 + digit;
+        str++;
+    } while (*str >= '0' && *str <= '9');
+    *str_p = str;
+    *value_p = value;
+    return true;
+}
+
+/*---------------------------------------------------------------------------*/
+static na_return_t
+na_ofi_cxi_auth_key_select(const char *str, const char *domain_name,
+    uint32_t *svc_id_p, uint16_t *vni_p)
+{
+    bool selected = false;
+    uint32_t selected_svc_id = 0, selected_vni = 0;
+    size_t domain_len = strlen(domain_name);
+
+    for (;;) {
+        const char *interface;
+        uint32_t svc_id, vni;
+
+        if (!na_ofi_cxi_auth_key_number(&str, UINT32_MAX, &svc_id) ||
+            *str++ != ':' ||
+            !na_ofi_cxi_auth_key_number(&str, UINT16_MAX, &vni) ||
+            *str++ != ':' || strncmp(str, "cxi", 3) != 0)
+            return NA_INVALID_ARG;
+        interface = str;
+        str += 3;
+        if (*str < '0' || *str > '9')
+            return NA_INVALID_ARG;
+        do {
+            str++;
+        } while (*str >= '0' && *str <= '9');
+        if (*str != '\0' && *str != ',')
+            return NA_INVALID_ARG;
+        if ((size_t) (str - interface) == domain_len &&
+            strncmp(interface, domain_name, domain_len) == 0) {
+            if (selected)
+                return NA_INVALID_ARG;
+            selected = true;
+            selected_svc_id = svc_id;
+            selected_vni = vni;
+        }
+        if (*str == '\0')
+            break;
+        str++;
+    }
+
+    if (!selected)
+        return NA_NOENTRY;
+    *svc_id_p = selected_svc_id;
+    *vni_p = (uint16_t) selected_vni;
+    return NA_SUCCESS;
+}
+
+/*---------------------------------------------------------------------------*/
 static na_return_t
 na_ofi_parse_cxi_auth_key(const char *str, const char *domain_name,
     struct cxi_auth_key *auth_key, size_t *auth_key_size_p)
@@ -5288,11 +5365,26 @@ na_ofi_domain_open(const struct na_ofi_fabric *na_ofi_fabric,
         na_ofi_domain->av_auth_key = true;
         base_auth_key_p = (const union na_ofi_auth_key *) auth_key;
     } else if (auth_key && ((const char *) auth_key)[0] != '\0') {
+        const char *key = (const char *) auth_key;
+        char selected_key[NA_OFI_MAX_AUTH_KEY_LEN];
         size_t auth_key_size;
 
-        ret = na_ofi_parse_auth_key((const char *) auth_key,
-            na_ofi_fabric->prov_type, na_ofi_domain->name, &base_auth_key,
-            &auth_key_size);
+        if (na_ofi_fabric->prov_type == NA_OFI_PROV_CXI &&
+            na_ofi_cxi_auth_key_is_list(key)) {
+            uint32_t svc_id;
+            uint16_t vni;
+
+            ret = na_ofi_cxi_auth_key_select(
+                key, na_ofi_domain->name, &svc_id, &vni);
+            NA_CHECK_SUBSYS_NA_ERROR(cls, error, ret,
+                "Invalid CXI auth key list or no unique key for domain %s",
+                na_ofi_domain->name);
+            snprintf(selected_key, sizeof(selected_key), "%" PRIu32 ":%" PRIu16,
+                svc_id, vni);
+            key = selected_key;
+        }
+        ret = na_ofi_parse_auth_key(key, na_ofi_fabric->prov_type,
+            na_ofi_domain->name, &base_auth_key, &auth_key_size);
         NA_CHECK_SUBSYS_NA_ERROR(cls, error, ret, "Could not parse auth key");
 
         /* Keep a copy of the domain auth key for later use */
@@ -8515,7 +8607,9 @@ na_ofi_initialize(
 #if FI_VERSION_GE(FI_COMPILE_VERSION, FI_VERSION(1, 20))
     /* Parse auth key range info */
     if ((na_ofi_prov_flags[prov_type] & NA_OFI_AV_AUTH_KEY) &&
-        na_init_info->auth_key && na_init_info->auth_key[0] != '\0') {
+        na_init_info->auth_key && na_init_info->auth_key[0] != '\0' &&
+        !(prov_type == NA_OFI_PROV_CXI &&
+            na_ofi_cxi_auth_key_is_list(na_init_info->auth_key))) {
         ret = na_ofi_parse_auth_key_range(na_init_info->auth_key, prov_type,
             &base_auth_key, &info.num_auth_keys);
         NA_CHECK_SUBSYS_NA_ERROR(cls, error, ret,
