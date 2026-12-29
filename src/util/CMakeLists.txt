@@ -255,6 +255,7 @@ endif()
 # Specify project private header files
 #------------------------------------------------------------------------------
 set(MERCURY_UTIL_PRIVATE_HEADERS
+  ${CMAKE_CURRENT_SOURCE_DIR}/mercury_random.h
   ${CMAKE_CURRENT_SOURCE_DIR}/mercury_util_error.h
 )
 

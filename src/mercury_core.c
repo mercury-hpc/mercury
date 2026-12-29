@@ -16,6 +16,7 @@
 #include "mercury_mem.h"
 #include "mercury_param.h"
 #include "mercury_poll.h"
+#include "mercury_random.h"
 #include "mercury_thread_condition.h"
 #include "mercury_thread_mutex.h"
 #include "mercury_thread_pool.h"
@@ -1152,16 +1153,16 @@ hg_core_counters_init(struct hg_core_counters *hg_core_counters)
 static HG_INLINE na_tag_t
 hg_core_gen_request_tag(struct hg_core_private_class *hg_core_class)
 {
-    na_tag_t request_tag = 0;
+    na_tag_t tag, next_tag;
 
-    /* Compare and swap tag if reached max tag */
-    if (!hg_atomic_cas32(&hg_core_class->request_tag,
-            (int32_t) hg_core_class->request_max_tag, 0)) {
-        /* Increment tag */
-        request_tag = (na_tag_t) hg_atomic_incr32(&hg_core_class->request_tag);
-    }
+    /* Increment tag, start again from 0 if reached max tag */
+    do {
+        tag = (na_tag_t) hg_atomic_get32(&hg_core_class->request_tag);
+        next_tag = (tag >= hg_core_class->request_max_tag) ? 0 : tag + 1;
+    } while (!hg_atomic_cas32(
+        &hg_core_class->request_tag, (int32_t) tag, (int32_t) next_tag));
 
-    return request_tag;
+    return next_tag;
 }
 
 /*---------------------------------------------------------------------------*/
@@ -1459,6 +1460,13 @@ hg_core_init(const char *na_info_string, bool na_listen, unsigned int version,
         "Option auto_sm requested but NA SM pluging was not compiled, "
         "please turn ON NA_USE_SM in CMake options");
 #endif
+
+    /* Do not start at the same tag in every process. A response to a process
+     * that is gone can reach a new process that has the same address, and is
+     * then less likely to match a request of that process. */
+    hg_atomic_set32(&hg_core_class->request_tag,
+        (int32_t) (hg_random_start(hg_core_class) %
+                   hg_core_class->request_max_tag));
 
     *class_p = hg_core_class;
 
