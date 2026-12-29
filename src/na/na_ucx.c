@@ -385,6 +385,19 @@ na_uct_get_md_info(uct_component_h component, const char *md_name,
     const char *protocol_name, struct na_protocol_info **na_protocol_info_p);
 
 /**
+ * Append to TLS list the transports that can access device memory.
+ */
+static na_return_t
+na_uct_append_mem_tls(char **tls_p);
+
+/**
+ * Append to TLS list the transports of MD, if it detects device memory.
+ */
+static na_return_t
+na_uct_md_append_mem_tls(
+    uct_component_h component, const char *md_name, char **tls_p);
+
+/**
  * Print debug info.
  */
 #ifdef NA_HAS_DEBUG
@@ -396,8 +409,8 @@ na_ucp_tostr(void *data, enum na_ucp_type datatype);
  * Init config.
  */
 static na_return_t
-na_ucp_config_init(
-    const char *tls, const char *net_devices, ucp_config_t **config_p);
+na_ucp_config_init(const char *tls, const char *net_devices, bool mem_device,
+    ucp_config_t **config_p);
 
 /**
  * Release config.
@@ -1476,6 +1489,111 @@ error:
 }
 
 /*---------------------------------------------------------------------------*/
+static na_return_t
+na_uct_append_mem_tls(char **tls_p)
+{
+    uct_component_h *components = NULL;
+    unsigned int num_components, i, j;
+    ucs_status_t status;
+    na_return_t ret;
+
+    status = uct_query_components(&components, &num_components);
+    NA_CHECK_SUBSYS_ERROR(cls, status != UCS_OK, error, ret,
+        na_ucs_status_to_na(status), "uct_query_components() failed (%s)",
+        ucs_status_string(status));
+
+    for (i = 0; i < num_components; i++) {
+        uct_component_attr_t attr = {
+            .field_mask = UCT_COMPONENT_ATTR_FIELD_MD_RESOURCE_COUNT};
+
+        status = uct_component_query(components[i], &attr);
+        if (status != UCS_OK || attr.md_resource_count == 0)
+            continue;
+
+        attr.field_mask = UCT_COMPONENT_ATTR_FIELD_MD_RESOURCES;
+        attr.md_resources =
+            alloca(sizeof(*attr.md_resources) * attr.md_resource_count);
+        status = uct_component_query(components[i], &attr);
+        if (status != UCS_OK)
+            continue;
+
+        for (j = 0; j < attr.md_resource_count; j++) {
+            ret = na_uct_md_append_mem_tls(
+                components[i], attr.md_resources[j].md_name, tls_p);
+            NA_CHECK_SUBSYS_NA_ERROR(
+                cls, error, ret, "Could not append memory transports");
+        }
+    }
+
+    uct_release_component_list(components);
+
+    return NA_SUCCESS;
+
+error:
+    if (components != NULL)
+        uct_release_component_list(components);
+
+    return ret;
+}
+
+/*---------------------------------------------------------------------------*/
+static na_return_t
+na_uct_md_append_mem_tls(
+    uct_component_h component, const char *md_name, char **tls_p)
+{
+    uct_md_config_t *md_config;
+    uct_md_h md = NULL;
+    uct_md_attr_t md_attr;
+    uct_tl_resource_desc_t *resources = NULL;
+    unsigned int num_resources = 0, i;
+    na_return_t ret = NA_SUCCESS;
+    ucs_status_t status;
+
+    /* An MD that cannot be used is not an error, UCX will not use it either */
+    status = uct_md_config_read(component, NULL, NULL, &md_config);
+    if (status != UCS_OK)
+        return NA_SUCCESS;
+
+    status = uct_md_open(component, md_name, md_config, &md);
+    uct_config_release(md_config);
+    if (status != UCS_OK)
+        return NA_SUCCESS;
+
+    status = uct_md_query(md, &md_attr);
+    if (status != UCS_OK || md_attr.cap.detect_mem_types == 0)
+        goto done;
+
+    status = uct_md_query_tl_resources(md, &resources, &num_resources);
+    if (status != UCS_OK)
+        goto done;
+
+    for (i = 0; i < num_resources; i++) {
+        size_t len;
+        char *tls;
+
+        /* One resource per device, same transport */
+        if (i > 0 &&
+            strcmp(resources[i].tl_name, resources[i - 1].tl_name) == 0)
+            continue;
+
+        len = strlen(*tls_p) + strlen(resources[i].tl_name) + 2;
+        tls = malloc(len);
+        NA_CHECK_SUBSYS_ERROR(cls, tls == NULL, done, ret, NA_NOMEM,
+            "Could not allocate TLS list of size %zu", len);
+        (void) snprintf(tls, len, "%s,%s", *tls_p, resources[i].tl_name);
+        free(*tls_p);
+        *tls_p = tls;
+    }
+
+done:
+    if (resources != NULL)
+        uct_release_tl_resource_list(resources);
+    uct_md_close(md);
+
+    return ret;
+}
+
+/*---------------------------------------------------------------------------*/
 #ifdef NA_HAS_DEBUG
 static char *
 na_ucp_tostr(void *data, enum na_ucp_type datatype)
@@ -1513,10 +1631,11 @@ error:
 
 /*---------------------------------------------------------------------------*/
 static na_return_t
-na_ucp_config_init(
-    const char *tls, const char *net_devices, ucp_config_t **config_p)
+na_ucp_config_init(const char *tls, const char *net_devices, bool mem_device,
+    ucp_config_t **config_p)
 {
     ucp_config_t *config = NULL;
+    char *mem_tls = NULL;
     ucs_status_t status;
     na_return_t ret;
 
@@ -1525,6 +1644,25 @@ na_ucp_config_init(
     NA_CHECK_SUBSYS_ERROR(cls, status != UCS_OK, error, ret,
         na_ucs_status_to_na(status), "ucp_config_read() failed (%s)",
         ucs_status_string(status));
+
+    /* UCX supports device memory through transports of its own (cuda_copy,
+     * rocm_copy, etc), which a list with the requested transport only turns
+     * off */
+    if (mem_device) {
+        mem_tls = strdup(tls);
+        NA_CHECK_SUBSYS_ERROR(cls, mem_tls == NULL, error, ret, NA_NOMEM,
+            "Could not dup TLS list");
+
+        ret = na_uct_append_mem_tls(&mem_tls);
+        NA_CHECK_SUBSYS_NA_ERROR(
+            cls, error, ret, "Could not append memory transports");
+
+        if (strcmp(mem_tls, tls) == 0)
+            NA_LOG_SUBSYS_WARNING(cls,
+                "Device memory requested but UCX has no transport for it, "
+                "check that UCX supports this device");
+        tls = mem_tls;
+    }
 
     /* Set user-requested transport */
     status = ucp_config_modify(config, "TLS", tls);
@@ -1572,11 +1710,14 @@ na_ucp_config_init(
         "Now using the following UCX global configuration", "%s",
         na_ucp_tostr(config, NA_UCP_CONFIG));
 
+    free(mem_tls);
+
     *config_p = config;
 
     return NA_SUCCESS;
 
 error:
+    free(mem_tls);
     if (config)
         ucp_config_release(config);
 
@@ -4207,7 +4348,8 @@ na_ucx_initialize(
         expected_size_max ? expected_size_max : NA_UCX_MSG_SIZE_MAX;
 
     /* Init config options */
-    ret = na_ucp_config_init(na_info->protocol_name, net_device, &config);
+    ret = na_ucp_config_init(na_info->protocol_name, net_device,
+        na_init_info->request_mem_device, &config);
     NA_CHECK_SUBSYS_NA_ERROR(
         cls, error, ret, "Could not initialize UCX config");
 
