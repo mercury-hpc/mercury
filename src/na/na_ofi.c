@@ -20,6 +20,7 @@
 #include "mercury_inet.h"
 #include "mercury_mem.h"
 #include "mercury_mem_pool.h"
+#include "mercury_random.h"
 #include "mercury_thread.h"
 #include "mercury_thread_mutex.h"
 #include "mercury_thread_rwlock.h"
@@ -5440,8 +5441,20 @@ na_ofi_domain_open(const struct na_ofi_fabric *na_ofi_fabric,
     na_ofi_domain->max_key =
         (domain_attr->mr_key_size == 8)
             ? INT64_MAX
-            : (int64_t) (1UL << (domain_attr->mr_key_size * 8)) - 1;
+            : ((int64_t) 1 << (domain_attr->mr_key_size * 8)) - 1;
     NA_LOG_SUBSYS_DEBUG(cls, "MR max key is %" PRId64, na_ofi_domain->max_key);
+
+    /* Do not start at the same key in every process. An RMA operation meant for
+     * a process that is gone can reach a new process that has the same address,
+     * and is then less likely to find a memory region of that process. */
+    if (!(domain_attr->mr_mode & FI_MR_PROV_KEY)) {
+        NA_CHECK_SUBSYS_ERROR(cls, na_ofi_domain->max_key == 0, error, ret,
+            NA_PROTONOSUPPORT, "MR key size (%zu) is not supported",
+            domain_attr->mr_key_size);
+        hg_atomic_set64(&na_ofi_domain->requested_key,
+            (int64_t) (hg_random_start(na_ofi_domain) %
+                       (uint64_t) na_ofi_domain->max_key));
+    }
 
     /* Cache max tag (TODO may want to increase) */
     NA_CHECK_SUBSYS_ERROR(cls, domain_attr->cq_data_size < 4, error, ret,
@@ -6428,10 +6441,15 @@ out:
 static uint64_t
 na_ofi_mem_key_gen(struct na_ofi_domain *na_ofi_domain)
 {
-    return (hg_atomic_cas64(
-               &na_ofi_domain->requested_key, na_ofi_domain->max_key, 0))
-               ? 1 /* Incremented value */
-               : (uint64_t) hg_atomic_incr64(&na_ofi_domain->requested_key);
+    int64_t key, next_key;
+
+    /* Increment key, start again from 1 if reached max key */
+    do {
+        key = hg_atomic_get64(&na_ofi_domain->requested_key);
+        next_key = (key >= na_ofi_domain->max_key) ? 1 : key + 1;
+    } while (!hg_atomic_cas64(&na_ofi_domain->requested_key, key, next_key));
+
+    return (uint64_t) next_key;
 }
 
 /*---------------------------------------------------------------------------*/
